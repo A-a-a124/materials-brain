@@ -455,6 +455,10 @@ aside{background:#fff}
 
 /* heat map and tables: SAP semantic colours */
 table td{border-bottom-color:#eaecee}
+/* network view switch: neighbourhood of the selected part, or the whole catalogue */
+.nmodes{display:flex;gap:0;border:1px solid #bcc3ca;border-radius:8px;overflow:hidden;margin-bottom:6px}
+.nmodes .nm{flex:1;border:0!important;border-radius:0!important;background:#fff;color:#0064d9;font-weight:600;padding:6px 8px}
+.nmodes .nm.on{background:#0070f2!important;color:#fff!important}
 
 @media (max-width:900px){main{grid-template-columns:1fr;grid-template-rows:auto 60vh auto;height:auto}
 aside{border-right:0;border-bottom:1px solid var(--line)}}
@@ -489,6 +493,9 @@ aside{border-right:0;border-bottom:1px solid var(--line)}}
     <label><input type="checkbox" data-l="stock" checked> <span class="ln" style="border-color:var(--site)"></span> Held at that warehouse</label>
     <label><input type="checkbox" data-l="source" checked> <span class="ln" style="border-color:var(--sup)"></span> Bought from (red = only one supplier)</label>
     <p class="hint">Bigger dot = more ways to do its job. Scroll to zoom, drag to move, click a dot for a plain explanation.</p>
+    <h3>View</h3>
+    <div class="nmodes"><button class="nm on" data-m="focus">Selected part</button><button class="nm" data-m="all">Whole catalogue</button></div>
+    <p class="hint" id="netMode"></p>
     <button id="reset">Reset view</button>
     </div>
     <h3>Empty shelf - but an alternative exists</h3>
@@ -563,7 +570,29 @@ nodes.forEach((n, i) => {
   const ring = nodes.filter(n => n.kind === kind);
   ring.forEach((n, i) => { const a = off + 2 * Math.PI * i / ring.length; n.x = Math.cos(a) * R; n.y = Math.sin(a) * R; n.anchor = true; });
 });
-const visible = n => show[n.kind] && (n.kind !== "item" || show[n.crit]);
+// Neighbourhood view: only the chosen part, what it links to, and its job family - readable at a glance.
+let only = null, saved = null;
+const visible = n => show[n.kind] && (n.kind !== "item" || show[n.crit]) && (!only || only.has(n.id));
+function netFocus(n) {
+  if (!n || n.kind !== "item") { only = null; } else {
+    only = new Set([n.id, ...adj.get(n.id)]);
+    [...adj.get(n.id)].forEach(id => { const m = byId.get(id); if (m && (m.kind === "function" || n.subs.some(s => s.id === id))) adj.get(id).forEach(x => only.add(x)); });
+  }
+  const t = $("#netMode"); if (t) t.innerHTML = only ? `Showing <b>${n.id}</b>: its alternatives, family, warehouses and suppliers (${only.size} nodes).` : "Showing the whole catalogue.";
+  document.querySelectorAll("#netctl .nm").forEach(b => b.classList.toggle("on", (b.dataset.m === "focus") === !!only));
+  // Lay the neighbourhood out as a small radial tree: the part in the middle, direct links on the inner ring,
+  // the family and second-step parts on the outer ring. The whole-catalogue layout is put back on exit.
+  if (only) {
+    if (!saved) saved = new Map(nodes.map(m => [m.id, [m.x, m.y]]));
+    else saved.forEach(([x, y], id) => { const m = byId.get(id); m.x = x; m.y = y; });
+    const inner = [...adj.get(n.id)].filter(id => only.has(id)), outer = [...only].filter(id => id !== n.id && !inner.includes(id));
+    n.x = 0; n.y = 0;
+    inner.forEach((id, i) => { const m = byId.get(id), a = i / inner.length * 2 * Math.PI - Math.PI / 2; m.x = Math.cos(a) * 170; m.y = Math.sin(a) * 170; });
+    outer.forEach((id, i) => { const m = byId.get(id), a = (i + .5) / outer.length * 2 * Math.PI - Math.PI / 2; m.x = Math.cos(a) * 330; m.y = Math.sin(a) * 330; });
+    nodes.forEach(m => { m.vx = 0; m.vy = 0; }); alpha = 0;
+  } else if (saved) { saved.forEach(([x, y], id) => { const m = byId.get(id); m.x = x; m.y = y; }); saved = null; alpha = Math.max(alpha, .05); }
+  fit(); kick();
+}
 const linkVisible = l => show[l.kind] && visible(l.a) && visible(l.b);
 const LEN = {member: 55, equivalent: 22, substitute: 48, source: 170, stock: 150};
 const STR = {member: .03, equivalent: .08, substitute: .02, source: .0015, stock: .002};
@@ -588,7 +617,8 @@ function tick() {
 const cv = $("#cv"), ctx = cv.getContext("2d"), wrap = $("#canvasWrap");
 let W = 0, H = 0, cam = {s: .8, x: 0, y: 0};
 function resize() { const dpr = window.devicePixelRatio || 1; W = wrap.clientWidth; H = wrap.clientHeight;
-  cv.width = W * dpr; cv.height = H * dpr; ctx.setTransform(dpr, 0, 0, dpr, 0, 0); }
+  cv.width = W * dpr; cv.height = H * dpr; ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  requestAnimationFrame(() => kick()); }  // a resized canvas is blank until it is drawn again
 window.addEventListener("resize", resize); resize();
 const toScreen = (x, y) => [W / 2 + (x + cam.x) * cam.s, H / 2 + (y + cam.y) * cam.s];
 const toWorld = (sx, sy) => [(sx - W / 2) / cam.s - cam.x, (sy - H / 2) / cam.s - cam.y];
@@ -603,10 +633,10 @@ function colorOf(n) { return n.kind === "item" ? css("--" + n.crit) : n.kind ===
 function draw() {
   ctx.clearRect(0, 0, W, H);
   const focus = selected ? adj.get(selected.id) : null;
-  const dim = n => focus && n !== selected && !focus.has(n.id);
+  const dim = n => !only && focus && n !== selected && !focus.has(n.id);
   links.forEach(l => { if (!linkVisible(l)) return;
     const [x1, y1] = toScreen(l.a.x, l.a.y), [x2, y2] = toScreen(l.b.x, l.b.y);
-    const faded = focus && !(l.a === selected || l.b === selected);
+    const faded = !only && focus && !(l.a === selected || l.b === selected);
     ctx.globalAlpha = faded ? .06 : l.kind === "member" ? .35 : l.kind === "source" ? .35 : .85;
     ctx.setLineDash(l.kind === "substitute" ? [5, 4] : l.kind === "stock" && !l.idle ? [2, 3] : []);
     ctx.lineWidth = l.kind === "equivalent" ? 3 : l.kind === "substitute" ? 1.4 : 1;
@@ -622,7 +652,7 @@ function draw() {
   nodes.forEach(n => { if (!visible(n)) return; const [x, y] = toScreen(n.x, n.y), r = Math.max(2.5, n.r * cam.s);
     ctx.globalAlpha = dim(n) ? .12 : 1; shape(n, x, y, r); ctx.fillStyle = colorOf(n); ctx.fill();
     if (n === selected || n.dup) { ctx.lineWidth = n === selected ? 3 : 1.5; ctx.strokeStyle = n === selected ? css("--ink") : css("--eq"); ctx.stroke(); }
-    const lbl = n.kind === "function" || n.kind === "site" || n === selected || (focus && focus.has(n.id)) ||
+    const lbl = n.kind === "function" || n.kind === "site" || n === selected || !!only || (focus && focus.has(n.id)) ||
       (n.kind === "item" && (cam.s > 1.6 || (n.opts || []).length > 4)) || (n.kind === "supplier" && cam.s > 1.1);
     if (lbl && !dim(n)) { ctx.fillStyle = css("--ink"); ctx.font = (n.kind === "function" ? "600 " : "") + "11px Segoe UI, system-ui, sans-serif";
       ctx.fillText(n.label, x + r + 3, y + 4); }
@@ -716,14 +746,15 @@ function select(n) { selected = n; const d = $("#detail");
       <h3>Its parts</h3>` + items.map(x => `<div class="item">${go(x.id)} <span class="badge" style="background:${css("--" + x.crit)}">${x.crit}</span> ${x.desc}<div class="hint">${(x.opts || []).length} alternative(s)</div></div>`).join("");
   }
   d.querySelectorAll("[data-ev]").forEach(b => b.onclick = () => openEvidence(...b.dataset.ev.split("|")));
-  d.querySelectorAll("[data-go]").forEach(el => el.onclick = () => { const t = byId.get(el.dataset.go); if (t) { if (!visible(t)) { show[t.kind] = true; syncChecks(); } select(t); center(t); } });
+  d.querySelectorAll("[data-go]").forEach(el => el.onclick = () => { const t = byId.get(el.dataset.go); if (t) { if (!visible(t)) { show[t.kind] = true; syncChecks(); } select(t); if (only && t.kind === "item") netFocus(t); else center(t); } });
 }
 
 // Controls
 function syncChecks() { document.querySelectorAll("input[data-n]").forEach(c => c.checked = show[c.dataset.n]); }
 document.querySelectorAll("input[data-n],input[data-c],input[data-l]").forEach(c => c.onchange = () => {
   show[c.dataset.n || c.dataset.c || c.dataset.l] = c.checked; alpha = Math.max(alpha, .5); });
-$("#reset").onclick = () => { fit(); select(null); };
+$("#reset").onclick = () => { netFocus(null); select(null); };
+document.querySelectorAll("#netctl .nm").forEach(b => b.onclick = () => netFocus(b.dataset.m === "focus" ? (selected && selected.kind === "item" ? selected : byId.get("1000950001")) : null));
 $("#q").addEventListener("keydown", e => { if (e.key !== "Enter") return; const q = e.target.value.trim().toLowerCase(); if (!q) return;
   const n = nodes.find(x => x.id.toLowerCase() === q) || nodes.find(x => (x.label + " " + (x.desc || "") + " " + (x.function || "")).toLowerCase().includes(q));
   if (n) { if (!visible(n)) { show[n.kind] = true; if (n.crit) show[n.crit] = true; syncChecks(); } select(n); center(n); } });
@@ -735,7 +766,7 @@ if (!seen) guide.style.display = "flex";
 $("#help").onclick = () => guide.style.display = "flex";
 $("#gotit").onclick = () => { guide.style.display = "none"; try { localStorage.setItem("fmb-guide-seen", "1"); } catch (e) {} };
 guide.onclick = e => { if (e.target === guide) $("#gotit").onclick(); };
-$("#top").querySelectorAll("[data-go]").forEach(el => el.onclick = () => { const t = byId.get(el.dataset.go); select(t); center(t); });
+$("#top").querySelectorAll("[data-go]").forEach(el => el.onclick = () => { const t = byId.get(el.dataset.go); select(t); if (only) netFocus(t); else center(t); });
 
 // ---------- Alternatives board: sections per tab, shortage timeline, guided tour ----------
 const ITEMS = nodes.filter(n => n.kind === "item");
@@ -867,7 +898,7 @@ function setTab(t, keepTour) {
     document.querySelectorAll("#board [data-page]").forEach(el => { el.style.display = el.dataset.page === t ? "" : "none"; });
     if (!document.body.classList.contains("kiosk")) $("#board").scrollTop = 0;
   }
-  if (net) { if (!keepTour) tourEnd(); resize(); fit(); alpha = Math.max(alpha, .3); }
+  if (net) { if (!keepTour) tourEnd(); resize(); netFocus(selected && selected.kind === "item" ? selected : byId.get("1000950001")); }
 }
 
 
